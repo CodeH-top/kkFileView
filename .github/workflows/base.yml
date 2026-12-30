@@ -1,4 +1,4 @@
-name: Build kkFileView base
+name: Build kkFileView and base (amd64)
 on: workflow_dispatch
 permissions:
   contents: read
@@ -6,60 +6,55 @@ permissions:
 concurrency: kkfileview-base
 
 env:
-  IMAGE: ghcr.io/codeh-top/kkfileview-base
+  BASE: ghcr.io/codeh-top/kkfileview-base
+  APP: ghcr.io/codeh-top/kkfileview
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          sparse-checkout: docker/kkfileview-base
           persist-credentials: false
-      - name: Build with Ubuntu default mirrors
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Package server
+        run: mvn -B -ntp package -Dmaven.test.skip=true
+      - name: Build and verify base
         working-directory: docker/kkfileview-base
         run: |
+          # Use Ubuntu's default mirrors on GitHub runners.
           sed -i '/sed -i .*mirrors.aliyun.com/d; s/^[[:space:]]*apt-get update/RUN apt-get update/' Dockerfile
-          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t base:test .
-      - name: Verify runtime
-        run: |
-          docker run --rm base:test sh -ec '
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$BASE:5.0.0" .
+          docker run --rm "$BASE:5.0.0" sh -ec '
             java -version
             libreoffice --version
             fc-list :lang=zh | grep -i wqy
-            test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+            test "$(dpkg --print-architecture)" = amd64
           '
-      - uses: docker/login-action@v3
+      - name: Build server from local base and check HTTP
+        run: |
+          sed -i "s|^FROM keking/kkfileview-base:5.0.0$|FROM $BASE:5.0.0|" Dockerfile
+          grep -Fx "FROM $BASE:5.0.0" Dockerfile
+          test -f server/target/kkFileView-5.0.3.tar.gz
+          docker build --platform linux/amd64 -t "$APP:5.0.3" .
+          docker run -d --name preview -p 127.0.0.1:8012:8012 "$APP:5.0.3"
+          trap 'docker logs --tail 80 preview; docker rm -f preview' EXIT
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 3 --max-time 10 -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:8012/
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push architecture image
+      - name: Publish and inspect both images
         run: |
-          ref="$IMAGE:$GITHUB_RUN_ID-${{ matrix.arch }}"
-          docker tag base:test "$ref"
-          docker push "$ref"
-  publish:
-    needs: build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish and inspect multi-platform image
-        run: |
-          docker buildx imagetools create -t "$IMAGE:5.0.0" -t "$IMAGE:latest" \
-            "$IMAGE:$GITHUB_RUN_ID-amd64" "$IMAGE:$GITHUB_RUN_ID-arm64"
-          docker buildx imagetools inspect "$IMAGE:5.0.0"
-          docker buildx imagetools inspect "$IMAGE:latest"
+          for ref in "$BASE:5.0.0" "$APP:5.0.3"; do
+            docker tag "$ref" "${ref%:*}:latest"
+            docker push "$ref"
+            docker push "${ref%:*}:latest"
+            docker buildx imagetools inspect "$ref"
+          done
